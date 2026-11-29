@@ -36,6 +36,10 @@
   var S = { sid: null, sent: 0, last: null, best: null };
 
   function randomId() {
+    // T-20：优先用强随机 UUID（122 bit），没有就退回旧格式，避免 sid 可枚举
+    if (window.crypto && typeof window.crypto.randomUUID === "function") {
+      return "web-" + window.crypto.randomUUID();
+    }
     return "web-" + Date.now().toString(36) + "-" + Math.random().toString(36).slice(2, 6);
   }
 
@@ -44,6 +48,17 @@
     S.sid = randomId();
     S.sent = 0;
     S.last = null;
+    S.best = null;
+    window.__A30_SESSION__ = S.sid;
+    return S.sid;
+  }
+
+  /* T-20 刷新恢复：复用已有 sid / 已送条数 / 上一次结果，不把历史重发一遍（不重判）。 */
+  function adopt(sid, sent, last) {
+    if (!sid) return reset();
+    S.sid = sid;
+    S.sent = Math.max(0, sent || 0);
+    S.last = last || null;
     S.best = null;
     window.__A30_SESSION__ = S.sid;
     return S.sid;
@@ -72,7 +87,10 @@
       var err = (data && data.error) || {};
       var msg = err.message || ("HTTP " + res.status);
       if (err.code) msg += "（" + err.code + "）";
-      throw new Error(msg);
+      var boom = new Error(msg);
+      boom.code = err.code || ("http_" + res.status);
+      boom.status = res.status;
+      throw boom;
     }
     return data;
   }
@@ -247,6 +265,7 @@
   window.A30Adapter = {
     analyze: analyze,
     reset: reset,
+    adopt: adopt,
     sessionId: sessionId,
     blank: blank,
     health: health,

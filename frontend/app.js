@@ -105,8 +105,88 @@ var state = {
   timer: null,
   qa: { asked: 0, lastTurn: 0, answers: {}, current: null },
   alerts: [], currentAlert: null, alertSeq: 0, alertLevel: 0,
-  kb: { version: "—", pending: "—" }
+  kb: { version: "—", pending: "—" },
+  lastAlertId: null
 };
+
+/* ---------- 本机会话持久化（T-20） ----------
+ * 口径（2026-11-29 定）：sessionStorage / 刷新不重判 / 存原文。
+ * - 只写浏览器会话存储：关标签页即失效，不落服务端磁盘；
+ * - 恢复时只回填界面，不把对话重发一遍（否则 turns 与告警会翻倍）；
+ * - 原文仅存本机，后端仍是脱敏文本（NFR-6），页面底部有说明与"清空本机记录"。
+ */
+var STORE_KEY = "a30.detect.v1";
+var STORE_VERSION = 1;
+var storeTimer = null;
+
+function storageBox(){
+  try { return window.sessionStorage; } catch (e) { return null; }
+}
+
+function saveStateNow(){
+  var box = storageBox();
+  if (!box || !state.sid) return;
+  try {
+    box.setItem(STORE_KEY, JSON.stringify({
+      schemaVersion: STORE_VERSION,
+      sid: state.sid,
+      role: $("#role") ? $("#role").value : "normal",
+      conv: state.conv,
+      history: state.history,
+      last: state.last,
+      alerts: state.alerts,
+      alertSeq: state.alertSeq,
+      alertLevel: state.alertLevel,
+      currentAlert: state.currentAlert,
+      lastAlertId: state.lastAlertId || null,
+      acked: !!state.acked
+    }));
+  } catch (e) { /* 隐私模式 / 配额满：退化为不持久化，不打断演示 */ }
+}
+
+function saveSoon(){
+  clearTimeout(storeTimer);
+  storeTimer = setTimeout(saveStateNow, 300);
+}
+
+function clearStored(){
+  var box = storageBox();
+  if (!box) return;
+  try { box.removeItem(STORE_KEY); } catch (e) { /* 忽略 */ }
+}
+
+function restoreState(){
+  var box = storageBox();
+  if (!box) return false;
+  var raw = null;
+  try { raw = box.getItem(STORE_KEY); } catch (e) { return false; }
+  if (!raw) return false;
+  var data = null;
+  try { data = JSON.parse(raw); } catch (e) { clearStored(); return false; }
+  if (!data || data.schemaVersion !== STORE_VERSION || !data.sid || !data.conv || !data.conv.length) {
+    clearStored();
+    return false;
+  }
+  var conv = data.conv.map(function(m){
+    return { w: m && m.w === "me" ? "me" : "them", t: m && m.t ? String(m.t) : "" };
+  }).filter(function(m){ return m.t; });
+  if (!conv.length) { clearStored(); return false; }
+  state.sid = String(data.sid);
+  state.conv = conv;
+  state.history = data.history || [];
+  state.last = data.last || null;
+  state.alerts = data.alerts || [];
+  state.alertSeq = data.alertSeq || state.alerts.length;
+  state.alertLevel = data.alertLevel || 0;
+  state.currentAlert = data.currentAlert || null;
+  state.lastAlertId = data.lastAlertId || null;
+  state.acked = !!data.acked;
+  if (data.role && $("#role")) $("#role").value = data.role;
+  /* 关键：把"历史都算已送过"告诉 adapter，刷新后不再重发（不重判） */
+  A30Adapter.adopt(state.sid, state.conv.length, state.last);
+  $("#sessVal").textContent = state.sid;
+  return true;
+}
 
 var $ = function(s){ return document.querySelector(s); };
 var $$ = function(s){ return Array.prototype.slice.call(document.querySelectorAll(s)); };
@@ -187,6 +267,7 @@ function addTurn(who){
   if (!v) { toast("先粘一条内容进来"); ta.focus(); return; }
   if (v.length > 4000) { toast("单条最多 4000 字，请分段粘"); return; }
   state.conv.push({ w: who, t: v });
+  saveSoon();
   ta.value = "";
   hideLoopback();
   paintConvo();
@@ -218,6 +299,7 @@ function predict(opts){
         var h = state.history.filter(function(x){ return x.turn < r.turns; });
         h.push({ turn: r.turns, score: r.score, level: r.level });
         state.history = h;
+        saveSoon();
         if (box) box.classList.remove("loading");
         busy = false;
         render();
@@ -512,6 +594,7 @@ $$(".presets .btn").forEach(function(b){
     $("#input").value = "";
     resetAlerts();
     newSession();
+    clearStored();
     predict();
   });
 });
@@ -532,6 +615,7 @@ $("#undo").addEventListener("click", function(){
   state.level = 0;
   state.history = state.history.filter(function(x){ return x.turn <= state.conv.length; });
   predict();
+  saveSoon();
   toast("已撤销上一条，等级已重算");
 });
 
@@ -543,8 +627,22 @@ $("#clear").addEventListener("click", function(){
   state.history = [];
   resetAlerts();
   newSession();
+  clearStored();
   render();
-  toast("对话已清空");
+  toast("对话已清空（本机记录同时删除）");
+});
+
+/* T-20：一键清掉本机记录（sessionStorage），同时结束当前会话 */
+$("#wipe").addEventListener("click", function(){
+  clearStored();
+  state.conv = [];
+  state.level = 0;
+  state.last = null;
+  state.history = [];
+  resetAlerts();
+  newSession();
+  render();
+  toast("本机记录已清除（sessionStorage）");
 });
 
 $("#pfToggle").addEventListener("click", function(){
@@ -556,6 +654,7 @@ $("#pfToggle").addEventListener("click", function(){
 $("#role").addEventListener("change", function(){
   var rv = $("#role").value;
   if (state.conv.length) predict({ refresh:true }); else render();
+  saveSoon();
   toast("角色已切换为「" + (ROLE_NAME[rv] || rv) + "」：分数与阈值已重算");
 });
 
@@ -592,6 +691,7 @@ $("#ackBtn").addEventListener("click", function(){
   A30Adapter.ack(state.lastAlertId, "ack").then(function(){
     a.acked = true;
     state.acked = true;
+    saveSoon();
     renderAlertPage();
     renderReport();
     toast("已回写后端：告警 → 已读 → 已介入");
@@ -609,6 +709,19 @@ function loadServerReport(){
     if (state.view === "report") renderReport();
   }).catch(function(e){
     state.serverReport = null;
+    if (e && e.code === "session_not_found") {
+      /* T-20：后端已清理这个会话 → 不崩，提示后开新会话并清本机记录 */
+      toast("后端已找不到这个会话（可能被清理），已为你新建会话");
+      clearStored();
+      state.conv = [];
+      state.level = 0;
+      state.last = null;
+      state.history = [];
+      resetAlerts();
+      newSession();
+      render();
+      return;
+    }
     toast("报告接口失败：" + e.message + "（页面仍显示本地汇总）");
   });
 }
@@ -717,6 +830,20 @@ function boot(){
   }
 }
 window.addEventListener("hashchange", boot);
-if (!state.sid) newSession();
+var restored = false;
+try { restored = restoreState(); } catch (e) { restored = false; clearStored(); }
+if (!restored && !state.sid) newSession();
 hydrateOverview();
-boot();
+if (restored) {
+  /* 刷新恢复：只回填界面，不重发对话（不重判）；报告/告警以后端为准 */
+  paintConvo();
+  render();
+  loadServerReport();
+  var hh = decodeURIComponent(location.hash.replace(/^#/, ""));
+  if (hh.indexOf("view=") >= 0) {
+    var vv = hh.split("view=")[1].split("&")[0];
+    if (["detect","alert","report"].indexOf(vv) >= 0) switchView(vv);
+  }
+} else {
+  boot();
+}

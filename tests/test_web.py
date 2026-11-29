@@ -33,10 +33,19 @@ def test_static_asset_is_served() -> None:
     assert "javascript" in resp.headers["content-type"]
     # 页面已接后端：app.js 里出现 adapter 调用（不再是原型自带的假判别器）
     assert "A30Adapter.analyze" in resp.text
+    # T-20：本机会话持久化的入口必须存在（key + 恢复函数 + 清空按钮）
+    assert "a30.detect.v1" in resp.text
+    assert "sessionStorage" in resp.text
 
     adapter = client.get("/static/adapter.js")
     assert adapter.status_code == 200
     assert "dim_weights" in adapter.text
+    # 刷新恢复靠 adopt()：没有它就只能新开 session，存了也接不上
+    assert "adopt" in adapter.text
+
+    page = client.get("/")
+    assert 'id="wipe"' in page.text
+    assert "本机只保留本次演练记录" in page.text
 
     css = client.get("/static/style.css")
     assert css.status_code == 200

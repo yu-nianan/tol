@@ -119,6 +119,7 @@ function giveFeedback(kind){
   if (!a) return;
   if (a.feedback) { toast("这条已经标记过了"); return; }
   a.feedback = kind;
+  saveSoon();
   if (kind === "scam") {
     toast("已记录你的判断（人工审核队列未接入，不会自动进案例库）");
   } else {

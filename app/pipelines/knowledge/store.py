@@ -110,14 +110,23 @@ class KnowledgeBase:
         self.case_index: BM25 | None = None
         self.ngram_index: NGramIndex | None = None
         self.synonyms: list[tuple[str, ...]] = []
+        # T-18：知识库版本，来自 cases.json 的 version；入库一次 patch+1
+        self.kb_version: str = ""
         self.reload()
 
     def reload(self) -> None:
         self.scripts = self._load_scripts()
-        self.cases = self._load_cases()
+        payload = _load_json(self.kb_dir / "cases.json")
+        self.kb_version = str(payload.get("version") or self.kb_version or "")
+        self.cases = self._build_cases(payload)
         self.synonyms = load_synonyms(self.kb_dir / "synonyms.json")
         self._rebuild_indexes()
-        log.info("知识库已加载 scripts=%s cases=%s", len(self.scripts), len(self.cases))
+        log.info(
+            "知识库已加载 scripts=%s cases=%s version=%s",
+            len(self.scripts),
+            len(self.cases),
+            self.kb_version,
+        )
 
     def _rebuild_indexes(self) -> None:
         if not self.cases:
@@ -151,8 +160,7 @@ class KnowledgeBase:
             )
         return scripts
 
-    def _load_cases(self) -> list[Case]:
-        payload = _load_json(self.kb_dir / "cases.json")
+    def _build_cases(self, payload: dict) -> list[Case]:
         return [
             Case(
                 id=item["id"],
@@ -248,9 +256,24 @@ class KnowledgeBase:
         return results
 
     def add_case(self, case: Case) -> bool:
-        """新增案例（去重）。返回 False 表示重复，未入库。"""
+        """新增案例（去重）。返回 False 表示重复，未入库。
+
+        入库即生效（人工审核开关 FR-4.2 暂缓）：每成功入库一次，
+        ``kb_version`` 的 patch 位 +1，告警/报告据此可追溯"当时基于哪版案例库"。
+        """
         if any(existing.id == case.id for existing in self.cases):
             return False
         self.cases.append(case)
         self._rebuild_indexes()
+        self._bump_version()
         return True
+
+    def _bump_version(self) -> str:
+        """版本号 patch+1（1.0.0 → 1.0.1）；解析不了就从 1.0.0 起。"""
+        parts = (self.kb_version or "1.0.0").split(".")
+        try:
+            parts[-1] = str(int(parts[-1]) + 1)
+        except (ValueError, IndexError):
+            parts = ["1", "0", "1"]
+        self.kb_version = ".".join(parts)
+        return self.kb_version

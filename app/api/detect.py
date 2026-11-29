@@ -37,9 +37,15 @@ from app.schemas import DetectResponse, DetectTextRequest
 router = APIRouter(prefix="/api/v1", tags=["detect"])
 
 
-def _detect(text: str, session_id: str, role: str) -> DetectResponse:
+def _detect(text: str, session_id: str, role: str, turn: int = 0, speaker: str = "them") -> DetectResponse:
     engine = get_engine()
-    alert, decision, latency_ms = engine.detect_text(text=text, session_id=session_id, role=role)
+    alert, decision, latency_ms = engine.detect_text(
+        text=text,
+        session_id=session_id,
+        role=role,
+        turn=turn,
+        speaker=speaker,
+    )
     return DetectResponse(
         session_id=session_id,
         decision=decision,
@@ -56,7 +62,7 @@ def _suffix_of(filename: str | None, fallback: str) -> str:
 
 @router.post("/detect/text", response_model=DetectResponse, summary="文本检测")
 def detect_text(payload: DetectTextRequest) -> DetectResponse:
-    return _detect(payload.text, payload.session_id, payload.role)
+    return _detect(payload.text, payload.session_id, payload.role, payload.turn, payload.speaker)
 
 
 @router.post("/detect/audio", response_model=DetectResponse, summary="音频检测（VAD 切段 + 可选 ASR）")

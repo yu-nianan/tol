@@ -12,8 +12,13 @@ function nowStr(){
          p(d.getHours()) + ":" + p(d.getMinutes()) + ":" + p(d.getSeconds());
 }
 
-/* 逐轮曲线：用每轮真实判别结果（app.js 在 predict 成功时写入 state.history） */
+/* 逐轮曲线：优先用后端报告里的 timeline（每轮一行，T-18）；
+ * 后端还没返回时退回本地 history，保证首屏不空。 */
 function scoreHistory(conv, role){
+  var srv = state.serverReport && state.serverReport.report && state.serverReport.report.timeline;
+  if (srv && srv.length) {
+    return srv.map(function(x){ return { turn: x.turn, score: x.score, level: x.level }; });
+  }
   var hist = (state.history || []).slice().sort(function(a, b){ return a.turn - b.turn; });
   if (hist.length) return hist;
   var r = analyze(conv, role);
@@ -82,6 +87,8 @@ function renderReport(){
   var lvColor = lv >= 3 ? "var(--l3)" : lv >= 2 ? "var(--l2)" : lv >= 1 ? "var(--l1)" : "var(--l0)";
   var g = state.guardian;
   var at = state.reportAt || nowStr();
+  var kbVer = (state.serverReport && state.serverReport.report && state.serverReport.report.kb_version) ||
+              (state.engine && state.engine.kb_version) || "";
   var themEv = r.ev.filter(function(e){ return e.speaker === "them"; });
   var meEv = r.ev.filter(function(e){ return e.speaker === "me"; });
   var p = [];
@@ -89,7 +96,7 @@ function renderReport(){
   p.push('<div class="reply">');
   p.push('<div class="rep-head"><div style="flex:1"><h1>安全监测报告</h1>' +
     '<div class="muted" style="margin-top:6px">会话 ' + esc(sessId()) + ' · 生成于 ' + esc(at) +
-    ' · 角色 ' + esc(ROLE_NAME[role] || role) + '</div></div>' +
+    ' · 角色 ' + esc(ROLE_NAME[role] || role) + (kbVer ? ' · 知识库 ' + esc(kbVer) : '') + '</div></div>' +
     '<div class="r">等级：<b style="color:' + lvColor + '">' + levelText(lv) + '</b><br>' +
     '评分：' + r.score.toFixed(1) + ' / 100<br>轮次：' + r.turns + '</div></div>');
 
@@ -114,9 +121,8 @@ function renderReport(){
   if (r.ev.length) {
     p.push('<table><thead><tr><th style="width:50px">轮次</th><th style="width:50px">来源</th><th>证据</th><th style="width:54px">权重</th></tr></thead><tbody>');
     r.ev.forEach(function(e){
-      var m = e.cod.match(/第(\d+)轮/);
-      p.push('<tr><td class="mono">' + (m ? m[1] : "—") + '</td>' +
-        '<td>' + (e.speaker === "them" ? "对方" : "我") + '</td>' +
+      p.push('<tr><td class="mono">' + (e.turn ? e.turn : "—") + '</td>' +
+        '<td>' + (e.speaker === "me" ? "我" : (e.speaker === "system" ? "系统" : "对方")) + '</td>' +
         '<td>' + esc(e.lab) + '：' + esc(e.quo) + '</td>' +
         '<td class="mono">' + (e.w ? e.w.toFixed(2) : "—") + '</td></tr>');
     });
@@ -137,7 +143,7 @@ function renderReport(){
 
   p.push('<div class="sec"><h3>五、通知记录</h3><table>' +
     '<thead><tr><th style="width:110px">时间</th><th>对象</th><th>渠道</th><th style="width:110px">状态</th></tr></thead><tbody>');
-  var srv = state.serverReport && state.serverReport.notifications;
+  var srv = state.serverReport && state.serverReport.report && state.serverReport.report.notifications;
   if (srv && srv.length) {
     srv.forEach(function(n, i){
       var who = n.target || n.role || n.name || n.channel || ("通知 " + (i + 1));

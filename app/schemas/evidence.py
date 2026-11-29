@@ -41,6 +41,10 @@ class Evidence(BaseModel):
     confidence: float = Field(0.0, ge=0.0, le=1.0, description="该证据的可信度")
     modality: Modality = Modality.TEXT
     kind: SourceKind = SourceKind.RULE
+    # 证据归属（T-18）：第几条对话消息（1-based，0=未知）与说话人（them / me / system）
+    # 由检测入口带上来的序号原样写回，前端不再拿原文反查——反查会张冠李戴
+    turn: int = Field(0, ge=0, description="对话里的第几条消息（1-based）；0 表示未知")
+    speaker: str = Field("", description="them / me / system；空表示未知")
     meta: dict[str, object] = Field(default_factory=dict)
 
     def key(self) -> tuple[str, str]:

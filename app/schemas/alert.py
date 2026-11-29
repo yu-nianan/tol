@@ -112,6 +112,8 @@ class Alert(BaseModel):
     created_at: str = ""
     status: AlertStatus = AlertStatus.OPEN
     actions: list[str] = Field(default_factory=list)
+    # 产生这条告警时生效的知识库版本（T-18）：事后可追溯"当时是基于哪版案例库判的"
+    kb_version: str = ""
 
     @property
     def level_label(self) -> str:

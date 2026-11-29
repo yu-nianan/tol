@@ -105,7 +105,7 @@ var state = {
   timer: null,
   qa: { asked: 0, lastTurn: 0, answers: {}, current: null },
   alerts: [], currentAlert: null, alertSeq: 0, alertLevel: 0,
-  kb: { version: "—", pending: 0 }
+  kb: { version: "—", pending: "—" }
 };
 
 var $ = function(s){ return document.querySelector(s); };
@@ -669,7 +669,11 @@ function hydrateOverview(){
     setB(5, h.asr_enabled ? "已启用" : "未启用");
     setB(6, h.ocr_enabled ? "已启用" : "未启用");
     var ver = $("#kbVer");
-    if (ver) { ver.textContent = "未登记"; ver.title = "后端 /health 只给应用版本 " + (h.version || "—") + "，没有知识库版本号"; }
+    if (ver) {
+      ver.textContent = h.kb_version || "—";
+      ver.title = h.kb_version ? ("知识库版本 " + h.kb_version) : "后端未返回知识库版本（/health.kb_version）";
+    }
+    state.kb.version = h.kb_version || "—";
     updateKb();
   }).catch(function(e){
     toast("后端未连接：" + e.message + "（页面只展示空态，不做本地假判定）");

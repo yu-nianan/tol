@@ -11,7 +11,7 @@ from datetime import datetime
 from html import escape
 
 from app.pipelines.notify.sanitize import mask_data
-from app.schemas import Decision, Level, Report
+from app.schemas import Decision, Level, Report, ReportRound
 
 _RISK_LABELS = {
     "score": "综合评分",
@@ -22,6 +22,7 @@ _RISK_LABELS = {
     "turns": "会话轮次",
     "text_count": "文本条数",
     "modalities": "涉及模态",
+    "kb_version": "知识库版本",
     "script": "命中剧本",
     "stage": "剧本阶段",
     "stage_index": "阶段序号",
@@ -37,12 +38,17 @@ _SCRIPT_LABELS = {
 }
 
 _EVIDENCE_COLUMNS = (
+    ("turn", "轮次"),
+    ("speaker", "说话人"),
     ("code", "代号"),
     ("label", "名称"),
     ("text", "命中片段"),
     ("weight", "权重"),
     ("modality", "模态"),
 )
+
+# 证据说话人的中文口径（T-18）：原始值仍是 them / me / system，只在报告里展示成人话
+_SPEAKER_LABELS = {"them": "对方", "me": "我", "system": "系统", "": "—"}
 
 _CSS = (
     'body{margin:0;padding:28px;background:#f3f4f6;color:#111827;'
@@ -96,6 +102,8 @@ def build_report(
     decision: Decision,
     notifications: list[dict[str, object]],
     text_count: int,
+    rounds: list[dict[str, object]] | None = None,
+    kb_version: str = "",
 ) -> Report:
     evidence = decision.evidence
     modalities = sorted({ev.modality.value for ev in evidence})
@@ -112,6 +120,8 @@ def build_report(
         "text_count": text_count,
         "modalities": modalities,
     }
+    if kb_version:
+        risk_summary["kb_version"] = kb_version
     if decision.script is not None:
         risk_summary["script"] = decision.script.name
         risk_summary["stage"] = decision.script.stage_label
@@ -129,6 +139,8 @@ def build_report(
 
     evidence_chain = [
         {
+            "turn": ev.turn,
+            "speaker": ev.speaker,
             "code": ev.code,
             "label": ev.label,
             "text": ev.text,
@@ -142,6 +154,9 @@ def build_report(
 
     advice = list(decision.script.advice) if decision.script else default_advice(decision.level)
 
+    # 逐轮快照：每轮一行，报告曲线直接用它（不再由前端重算）。文本片段先脱敏再进模型。
+    timeline = [ReportRound.model_validate(mask_data(dict(item))) for item in (rounds or [])]
+
     report = Report(
         session_id=session_id,
         generated_at=datetime.now().isoformat(timespec="seconds"),
@@ -151,6 +166,8 @@ def build_report(
         advice=advice,
         notifications=list(notifications),
         turns=turns,
+        timeline=timeline,
+        kb_version=kb_version,
     )
     # 报告是给人看/归档的，落盘前统一脱敏；不做二次加工，字段契约不变
     return report.model_copy(
@@ -190,10 +207,11 @@ def render_report_html(report: Report) -> str:
             "<header>\n",
             "<h1>反诈风险分析报告</h1>\n",
             f'<div class="meta">会话：{session_id}　生成时间：{_cell(report.generated_at)}　'
-            f'轮次：{_cell(report.turns)}</div>\n',
+            f'轮次：{_cell(report.turns)}　知识库：{_cell(report.kb_version or "未登记")}</div>\n',
             f'<div class="meta">结论：<span class="badge">{level_label}</span>　综合评分 {score}</div>\n',
             "</header>\n",
-            f"<section><h2>一、风险说明</h2>{_kv_table(risk, _RISK_LABELS)}</section>\n",
+            f"<section><h2>一、风险说明</h2>{_kv_table(risk, _RISK_LABELS)}"
+            f"{_timeline_block(report.timeline)}</section>\n",
             f"<section><h2>二、证据链</h2>{_evidence_table(evidence)}</section>\n",
             f"<section><h2>三、剧本匹配</h2>{_script_block(script)}</section>\n",
             f"<section><h2>四、防范建议</h2>{_advice_list(advice)}</section>\n",
@@ -234,11 +252,40 @@ def _evidence_table(items: list[dict[str, object]]) -> str:
     header = "".join(f"<th>{escape(title)}</th>" for _, title in _EVIDENCE_COLUMNS)
     rows = "".join(
         "<tr>"
-        + "".join(f"<td>{_cell(item.get(key))}</td>" for key, _ in _EVIDENCE_COLUMNS)
+        + "".join(f"<td>{_evidence_cell(item.get(key), key)}</td>" for key, _ in _EVIDENCE_COLUMNS)
         + "</tr>"
         for item in items
     )
     return f"<table><thead><tr>{header}</tr></thead><tbody>{rows}</tbody></table>"
+
+
+def _evidence_cell(value: object, key: str) -> str:
+    """证据单元格：说话人显示成人话（them → 对方），其余走通用转义。"""
+    if key == "speaker":
+        return escape(_SPEAKER_LABELS.get(str(value or ""), str(value or "")))
+    return _cell(value)
+
+
+def _timeline_block(rows: list[ReportRound]) -> str:
+    """逐轮评分：报告曲线的原始数据，来自后端每轮快照（T-18）。"""
+    if not rows:
+        return ""
+    body = "".join(
+        "<tr>"
+        f"<td>{row.turn}</td>"
+        f"<td>{row.score:g}</td>"
+        f"<td>L{row.level}</td>"
+        f"<td>{row.stage_index}</td>"
+        f"<td>{_cell(row.script_name or '—')}</td>"
+        f"<td>{_cell(row.text_excerpt)}</td>"
+        "</tr>"
+        for row in rows
+    )
+    header = "<th>轮次</th><th>评分</th><th>等级</th><th>阶段序号</th><th>剧本</th><th>本轮片段</th>"
+    return (
+        '<p class="meta" style="margin-top:12px">逐轮评分（每轮一行，来自后端快照）</p>'
+        f"<table><thead><tr>{header}</tr></thead><tbody>{body}</tbody></table>"
+    )
 
 
 def _script_block(script: dict[str, object]) -> str:

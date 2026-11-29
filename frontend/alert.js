@@ -96,7 +96,7 @@ function renderAlertList(){
 /* ---------- 用户判定：确认诈骗 / 误报（FR-4 在用户侧的入口） ---------- */
 function feedbackRow(a){
   if (a.feedback === "scam") {
-    return '<div class="muted" style="margin-top:10px;color:var(--ok)">已确认是诈骗 · 已提交人工复核（待审 +1）</div>';
+    return '<div class="muted" style="margin-top:10px;color:var(--ok)">已确认是诈骗 · 已记录（人工审核队列未接入，不会自动进案例库）</div>';
   }
   if (a.feedback === "fp") {
     return '<div class="muted" style="margin-top:10px;color:var(--l2)">已标记为误报 · 不进案例库，会用于降低误报</div>';
@@ -120,9 +120,7 @@ function giveFeedback(kind){
   if (a.feedback) { toast("这条已经标记过了"); return; }
   a.feedback = kind;
   if (kind === "scam") {
-    state.kb.pending += 1;
-    updateKb();
-    toast("已提交人工复核（待审 +1）· 审核通过后用于更新识别能力");
+    toast("已记录你的判断（人工审核队列未接入，不会自动进案例库）");
   } else {
     toast("已标记误报 · 不进案例库，会用于降低误报");
   }

@@ -90,24 +90,8 @@
     return flags;
   }
 
-  /* 证据落到"第几轮、谁说的"：后端不给轮次，用原文在我方对话里反查 */
-  function squash(x) {
-    return String(x || "").replace(/[^0-9A-Za-z\u4e00-\u9fa5]/g, "");
-  }
-
-  function locate(conv, text) {
-    var t = squash(text);
-    for (var i = conv.length - 1; i >= 0; i--) {
-      var m = conv[i];
-      if (!m || !m.t) continue;
-      var mt = squash(m.t);
-      if (t && (mt.indexOf(t) >= 0 || t.indexOf(mt) >= 0)) {
-        return { turn: i + 1, speaker: m.w };
-      }
-    }
-    return { turn: conv.length, speaker: "them" };
-  }
-
+  /* 证据归属：后端在生成本轮证据时就带上 turn / speaker（T-18），
+     前端不再拿原文去对话里反查——反查在"同一句话出现两次 / 证据被截断 / 被脱敏"时必然猜错。 */
   function dimsOf(decision) {
     var weights = decision.dim_weights || {};
     var rates = decision.dims || {};
@@ -145,16 +129,17 @@
       : (shown && typeof shown.stage_weight === "number" ? shown.stage_weight : 0);
 
     var ev = evidences.map(function (e) {
-      var at = locate(conv, e.text);
       var tag = (e.meta && e.meta.stage) ? ("stage=" + e.meta.stage) : (e.code || "evidence");
+      var turn = typeof e.turn === "number" && e.turn > 0 ? e.turn : 0;
       return {
-        speaker: at.speaker,
+        speaker: e.speaker || "them",
+        turn: turn,
         lab: e.label || e.code || "证据",
         quo: e.text || "",
         cat: e.category || "",
         w: typeof e.weight === "number" ? e.weight : 0,
         stage: slot,
-        cod: "第" + at.turn + "轮 · " + tag +
+        cod: (turn ? "第" + turn + "轮 · " : "") + tag +
              (typeof e.weight === "number" ? " · w=" + e.weight.toFixed(2) : "")
       };
     });
@@ -166,7 +151,7 @@
         var hit = null;
         conv.forEach(function (m, i) { if (m.w === "me" && s.re.test(m.t)) hit = hit || (i + 1); });
         ev.push({
-          speaker: "me", lab: s.lab, quo: "", cat: "受害状态", w: 0, stage: slot,
+          speaker: "me", turn: hit || conv.length, lab: s.lab, quo: "", cat: "受害状态", w: 0, stage: slot,
           cod: "第" + (hit || conv.length) + "轮 · victim_state=" + s.flag
         });
       });
@@ -233,7 +218,8 @@
       if (conv[idx].w !== "them") { S.sent = idx + 1; continue; }
       var resp = await request("/detect/text", {
         method: "POST",
-        body: { text: conv[idx].t, session_id: sessionId(), role: role }
+        // turn/speaker 由前端给（它知道这是对话第几条、谁说的），后端原样盖章到证据上
+        body: { text: conv[idx].t, session_id: sessionId(), role: role, turn: idx + 1, speaker: conv[idx].w }
       });
       latency = resp.latency_ms || latency;
       S.last = decorate((resp.decision || {}), conv.slice(0, idx + 1), role, latency);

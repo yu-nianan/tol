@@ -21,6 +21,7 @@ def health() -> HealthResponse:
         version=settings.version,
         kb_scripts=engine.kb.script_count,
         kb_cases=engine.kb.case_count,
+        kb_version=engine.kb.kb_version,
         llm_enabled=settings.llm_enabled,
         asr_enabled=ASR_ENABLED,
         ocr_enabled=OCR_ENABLED,

@@ -52,6 +52,10 @@ LEVEL_ACTIONS: dict[Level, list[str]] = {
     Level.L3: ["全屏拦截", "语音告警", "通知监护人", "一键拨打 96110"],
 }
 
+# T-18：证据说话人只认这三种值；轮次快照最多留这么多轮（长会话不让内存无限涨）
+SPEAKERS = {"them", "me", "system"}
+MAX_ROUNDS = 100
+
 
 @dataclass
 class SessionState:
@@ -64,6 +68,8 @@ class SessionState:
     last_decision: Decision | None = None
     # 会话内已走到的剧本阶段（0–4），只增不减（T-07）
     stage_index: int = 0
+    # 逐轮快照（T-18）：报告曲线与"第几轮发生了什么"的事实来源，只保留最近 MAX_ROUNDS 轮
+    rounds: list[dict[str, object]] = field(default_factory=list)
 
 
 class DetectionEngine:
@@ -84,11 +90,22 @@ class DetectionEngine:
         return state
 
     # ---------- 主流程 ----------
-    def detect_text(self, text: str, session_id: str = "default", role: str = "normal"):
+    def detect_text(
+        self,
+        text: str,
+        session_id: str = "default",
+        role: str = "normal",
+        turn: int = 0,
+        speaker: str = "them",
+    ):
         started = time.perf_counter()
         clean = normalize(text)
         masked = mask_sensitive(clean)
         state = self._state(session_id, role)
+        # T-18：轮次与说话人由调用方给（前端知道"这是对话第几条、谁说的"）；
+        # 没给就按本会话的检测次序编号，旧客户端行为不变。
+        round_turn = turn if turn > 0 else state.turns + 1
+        voice = speaker if speaker in SPEAKERS else "them"
 
         evidence: list[Evidence] = rules.extract(masked)
         self.store.record_turn(session_id, masked, role)
@@ -107,10 +124,14 @@ class DetectionEngine:
             state.turns += 1
             state.texts.append(masked)
             state.last_decision = decision
+            self._append_round(state, round_turn, decision, None, masked)
             return None, decision, (time.perf_counter() - started) * 1000
 
         context = self.store.context_evidence(session_id)
         if context is not None:
+            # 上下文摘要不是某一方说的话，标成 system，避免被误当成"对方说的"
+            context.speaker = "system"
+            context.turn = round_turn
             evidence.insert(0, context)
 
         script = self._match_script(masked)
@@ -142,6 +163,8 @@ class DetectionEngine:
             )
 
         # 证据累积（T-07）：历史证据参与本轮打分，但只保留最近 40 条，防止越滚越大
+        # T-18：本轮新证据统一盖"第几轮、谁说的"两个戳（已有的不覆盖）
+        self._stamp_evidence(evidence, round_turn, voice)
         scored = dedupe([*state.evidence[-40:], *evidence])
         state.stage_index = max(state.stage_index, self._stage_pos(script))
         stage_floor = STAGE_FLOOR_SCORE if state.stage_index >= STAGE_FLOOR_FROM else 0.0
@@ -202,6 +225,7 @@ class DetectionEngine:
             else:
                 reasons.append(why)
 
+        self._append_round(state, round_turn, decision, alert, masked)
         latency_ms = (time.perf_counter() - started) * 1000
         log.info(
             "文本检测完成",
@@ -285,9 +309,46 @@ class DetectionEngine:
             created_at=datetime.now().isoformat(timespec="seconds"),
             status=AlertStatus.OPEN,
             actions=LEVEL_ACTIONS[decision.level],
+            kb_version=self.kb.kb_version,
         )
         self.alerts[alert.id] = alert
         return alert
+
+    # ---------- 轮次与证据归属（T-18） ----------
+    def _stamp_evidence(self, evidence: list[Evidence], turn: int, speaker: str) -> None:
+        """给本轮证据补上"第几轮、谁说的"；已有值不覆盖（历史证据保留原出处）。"""
+        for ev in evidence:
+            if not ev.turn:
+                ev.turn = turn
+            if not ev.speaker:
+                ev.speaker = speaker
+
+    def _append_round(
+        self,
+        state: SessionState,
+        turn: int,
+        decision: Decision,
+        alert: Alert | None,
+        text: str,
+    ) -> None:
+        """落一行逐轮快照：报告曲线、'第几轮多少分'都从这份事实里读。"""
+        script = decision.script
+        top = sorted(decision.evidence, key=lambda ev: ev.weight, reverse=True)[:5]
+        state.rounds.append(
+            {
+                "turn": turn,
+                "score": decision.score,
+                "level": int(decision.level),
+                "stage_index": decision.stage_index,
+                "script_id": script.script_id if script else "",
+                "script_name": script.name if script else "",
+                "alert_id": alert.id if alert else None,
+                "evidence_codes": [ev.code for ev in top],
+                "text_excerpt": text[:60],
+            }
+        )
+        if len(state.rounds) > MAX_ROUNDS:
+            state.rounds = state.rounds[-MAX_ROUNDS:]
 
     # ---------- 干预 / 报告 ----------
     def ack_alert(self, alert_id: str, action: str, note: str = "") -> Alert:
@@ -313,6 +374,8 @@ class DetectionEngine:
             decision=state.last_decision,
             notifications=state.notifications,
             text_count=len(state.texts),
+            rounds=list(state.rounds),
+            kb_version=self.kb.kb_version,
         )
 
     # ---------- 知识库自更新 ----------
@@ -330,6 +393,28 @@ class DetectionEngine:
         return added, case.id if added else "案例已存在"
 
     # ---------- 概览 ----------
+    def list_alerts(
+        self,
+        *,
+        session_id: str | None = None,
+        level_min: int = 0,
+        status: AlertStatus | None = None,
+        limit: int = 20,
+    ) -> list[Alert]:
+        """告警列表（T-18）：按会话 / 最低等级 / 状态过滤，新的在前。
+
+        这里返回的是**后端真实存下来的告警**，刷新页面不用再靠前端自己攒。
+        """
+        items = list(self.alerts.values())
+        if session_id:
+            items = [a for a in items if a.session_id == session_id]
+        if level_min > 0:
+            items = [a for a in items if int(a.level) >= level_min]
+        if status is not None:
+            items = [a for a in items if a.status == status]
+        items.sort(key=lambda a: (a.created_at, a.id), reverse=True)
+        return items[: max(1, min(limit, 200))]
+
     def stats(self) -> dict[str, object]:
         return {
             "sessions": len(self.sessions),

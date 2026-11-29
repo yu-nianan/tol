@@ -1,70 +1,45 @@
-"""会话记忆：sqlite3 落盘 sessions / messages / alerts 三张表。
+"""会话记忆：对外仍叫 MemoryStore，内部是 storage.Storage 的薄适配器。
 
-没有 ORM、没有数据库服务；每次写入立即提交，所以"进程重启"（新建一个实例）
-仍能读到历史。测试就是用 tmp_path 下的同一个 db 文件新建实例来模拟重启的。
+T-19 起，**SQL 只出现在 `app/pipelines/storage.py` 一处**；本模块只保留 T-09 定下的
+方法签名（record_turn / recent_summary / context_evidence / record_alert / record_ack /
+recent_alerts / alert_count / turn_count），让 engine、profile、cooldown 一行都不用改。
+
+数据落在 `data/app.db`（可用 `APP_DB_PATH` 覆盖；`RESET_DB=1` 启动时清空）。
+相比 T-09 的旧实现，多了"会话状态可回读"：`save_session` / `load_session`。
 """
 
 from __future__ import annotations
 
-import sqlite3
-from datetime import datetime, timedelta
+import os
+from datetime import datetime
 from pathlib import Path
 
 from app.core.config import DATA_DIR
-from app.schemas import Alert, Evidence, Level, Modality, SourceKind
+from app.pipelines.storage import SessionRecord, Storage
+from app.schemas import Alert, AlertStatus, Evidence, Level, Modality, SourceKind
 
-DEFAULT_DB_NAME = "memory.sqlite3"
+DEFAULT_DB_NAME = "app.db"
 SUMMARY_TURNS = 5
 SUMMARY_MAX_CHARS = 200
 
-_SCHEMA = """
-CREATE TABLE IF NOT EXISTS sessions (
-    session_id TEXT PRIMARY KEY,
-    role       TEXT NOT NULL DEFAULT 'normal',
-    created_at TEXT NOT NULL,
-    updated_at TEXT NOT NULL
-);
-
-CREATE TABLE IF NOT EXISTS messages (
-    id         INTEGER PRIMARY KEY AUTOINCREMENT,
-    session_id TEXT NOT NULL,
-    role       TEXT NOT NULL DEFAULT 'normal',
-    text       TEXT NOT NULL,
-    created_at TEXT NOT NULL
-);
-
-CREATE INDEX IF NOT EXISTS idx_messages_session
-    ON messages(session_id, id);
-
-CREATE TABLE IF NOT EXISTS alerts (
-    alert_id    TEXT PRIMARY KEY,
-    session_id  TEXT NOT NULL,
-    score       REAL NOT NULL DEFAULT 0,
-    level       INTEGER NOT NULL DEFAULT 0,
-    script_name TEXT NOT NULL DEFAULT '',
-    status      TEXT NOT NULL DEFAULT 'open',
-    created_at  TEXT NOT NULL,
-    acked_at    TEXT
-);
-
-CREATE INDEX IF NOT EXISTS idx_alerts_session
-    ON alerts(session_id, created_at);
-"""
-
 
 class MemoryStore:
-    """三张表的轻量封装：写会话、取最近摘要、记告警、查冷却窗口。"""
+    """三张表的轻量封装：写会话、取最近摘要、记告警、查冷却窗口，以及会话状态回读。"""
 
     def __init__(self, db_path: str | Path | None = None) -> None:
-        self.db_path = Path(db_path) if db_path is not None else DATA_DIR / DEFAULT_DB_NAME
-        self.db_path.parent.mkdir(parents=True, exist_ok=True)
-        self._conn = sqlite3.connect(self.db_path, check_same_thread=False)
-        self._conn.row_factory = sqlite3.Row
-        self._conn.executescript(_SCHEMA)
-        self._conn.commit()
+        # 显式传路径优先；否则先看 APP_DB_PATH（测试隔离靠它），最后才落默认库
+        env_path = os.getenv("APP_DB_PATH", "").strip()
+        if db_path is not None:
+            self.db_path = Path(db_path)
+        elif env_path:
+            self.db_path = Path(env_path)
+        else:
+            self.db_path = DATA_DIR / DEFAULT_DB_NAME
+        self.db = Storage(path=self.db_path)
 
+    # Storage 每次调用自开连接，旧代码里的 close/with 仍可用（只是无事可做）
     def close(self) -> None:
-        self._conn.close()
+        return None
 
     def __enter__(self) -> MemoryStore:
         return self
@@ -82,34 +57,12 @@ class MemoryStore:
         created_at: str | None = None,
     ) -> int:
         """记一轮对话；会话不存在就建，角色与更新时间跟着最新一轮走。"""
-        moment = created_at or _now()
-        with self._conn:
-            self._conn.execute(
-                """
-                INSERT INTO sessions(session_id, role, created_at, updated_at)
-                VALUES (?, ?, ?, ?)
-                ON CONFLICT(session_id) DO UPDATE SET
-                    role = excluded.role,
-                    updated_at = excluded.updated_at
-                """,
-                (session_id, role, moment, moment),
-            )
-            cursor = self._conn.execute(
-                "INSERT INTO messages(session_id, role, text, created_at) VALUES (?, ?, ?, ?)",
-                (session_id, role, text, moment),
-            )
-        return int(cursor.lastrowid or 0)
+        self.db.ensure_session(session_id, role, created_at=created_at)
+        self.db.append_message(session_id, text=text, role=role, created_at=created_at)
+        return self.db.count_messages(session_id)
 
     def recent_messages(self, session_id: str, limit: int = SUMMARY_TURNS) -> list[dict[str, object]]:
-        rows = self._conn.execute(
-            """
-            SELECT role, text, created_at FROM messages
-            WHERE session_id = ?
-            ORDER BY id DESC LIMIT ?
-            """,
-            (session_id, limit),
-        ).fetchall()
-        return [dict(row) for row in reversed(rows)]
+        return self.db.recent_messages(session_id, limit)
 
     def recent_summary(self, session_id: str, max_chars: int = SUMMARY_MAX_CHARS) -> str:
         """最近 5 轮的摘要，硬上限 max_chars（默认 200 字），超出补省略号。"""
@@ -141,46 +94,60 @@ class MemoryStore:
         )
 
     def turn_count(self, session_id: str) -> int:
-        row = self._conn.execute(
-            "SELECT COUNT(*) AS n FROM messages WHERE session_id = ?", (session_id,)
-        ).fetchone()
-        return int(row["n"]) if row is not None else 0
+        return self.db.count_messages(session_id)
+
+    # ---------- 会话状态（T-19：重启可回读） ----------
+    def save_session(self, state: object, *, kb_version: str = "") -> None:
+        """把 engine.SessionState 的整体状态落库（字段名与 SessionState 一致）。"""
+        self.db.save_session(
+            str(state.session_id),
+            role=str(getattr(state, "role", "normal")),
+            turns=int(getattr(state, "turns", 0)),
+            texts=list(getattr(state, "texts", [])),
+            evidence=[item.model_dump() for item in getattr(state, "evidence", [])],
+            notifications=list(getattr(state, "notifications", [])),
+            last_decision=_decision_dump(getattr(state, "last_decision", None)),
+            stage_index=int(getattr(state, "stage_index", 0)),
+            rounds=list(getattr(state, "rounds", [])),
+            kb_version=kb_version,
+        )
+
+    def load_session(self, session_id: str) -> SessionRecord | None:
+        return self.db.load_session(session_id)
 
     # ---------- 告警 ----------
     def record_alert(self, alert: Alert, *, created_at: str | None = None) -> None:
-        moment = created_at or alert.created_at or _now()
-        with self._conn:
-            self._conn.execute(
-                """
-                INSERT INTO alerts(alert_id, session_id, score, level, script_name, status, created_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?)
-                ON CONFLICT(alert_id) DO UPDATE SET
-                    score = excluded.score,
-                    level = excluded.level,
-                    script_name = excluded.script_name,
-                    status = excluded.status
-                """,
-                (
-                    alert.id,
-                    alert.session_id,
-                    alert.score,
-                    int(alert.level),
-                    alert.script_name,
-                    alert.status.value,
-                    moment,
-                ),
-            )
+        if created_at:
+            alert.created_at = created_at
+        self.db.save_alert(alert)
 
-    def record_ack(
-        self, alert_id: str, status: str = "acked", *, now: str | None = None
-    ) -> bool:
+    def save_alert(self, alert: Alert) -> None:
+        self.db.save_alert(alert)
+
+    def get_alert(self, alert_id: str) -> Alert | None:
+        return self.db.get_alert(alert_id)
+
+    def list_alerts(
+        self,
+        *,
+        session_id: str | None = None,
+        level_min: int = 0,
+        status: AlertStatus | None = None,
+        limit: int = 20,
+    ) -> list[Alert]:
+        return self.db.list_alerts(
+            session_id=session_id, level_min=level_min, status=status, limit=limit
+        )
+
+    def record_ack(self, alert_id: str, status: str = "acked", *, now: str | None = None) -> bool:
         """人工处置回写；返回是否真的更新到一行。"""
-        with self._conn:
-            cursor = self._conn.execute(
-                "UPDATE alerts SET status = ?, acked_at = ? WHERE alert_id = ?",
-                (status, now or _now(), alert_id),
-            )
-        return cursor.rowcount > 0
+        target = AlertStatus.DISMISSED if status == "dismissed" else AlertStatus.ACKED
+        return self.db.update_alert_status(alert_id, target, acked_at=now) is not None
+
+    def mark_acked(self, alert_id: str, status: str = "acked", note: str = "") -> Alert | None:
+        """处置回写（带备注）：返回更新后的告警，找不到返回 None。"""
+        target = AlertStatus.DISMISSED if status == "dismissed" else AlertStatus.ACKED
+        return self.db.update_alert_status(alert_id, target, note)
 
     def recent_alerts(
         self,
@@ -190,18 +157,12 @@ class MemoryStore:
         window_minutes: int = 30,
         now: datetime | None = None,
     ) -> list[dict[str, object]]:
-        moment = now or datetime.now()
-        since = (moment - timedelta(minutes=window_minutes)).isoformat(timespec="seconds")
-        rows = self._conn.execute(
-            """
-            SELECT alert_id, session_id, score, level, script_name, status, created_at
-            FROM alerts
-            WHERE session_id = ? AND level >= ? AND created_at >= ?
-            ORDER BY created_at DESC, alert_id DESC
-            """,
-            (session_id, int(min_level), since),
-        ).fetchall()
-        return [dict(row) for row in rows]
+        return self.db.recent_alerts(
+            session_id,
+            min_level=int(min_level),
+            window_minutes=window_minutes,
+            now=now,
+        )
 
     def alert_count(
         self,
@@ -212,22 +173,17 @@ class MemoryStore:
         now: datetime | None = None,
     ) -> int:
         """历史告警次数（画像用）：按角色或会话过滤，默认看最近 30 天。"""
-        moment = now or datetime.now()
-        since = (moment - timedelta(days=days)).isoformat(timespec="seconds")
-        sql = "SELECT COUNT(*) AS n FROM alerts WHERE created_at >= ?"
-        params: list[object] = [since]
-        if session_id is not None:
-            sql += " AND session_id = ?"
-            params.append(session_id)
-        if role is not None:
-            sql += " AND session_id IN (SELECT session_id FROM sessions WHERE role = ?)"
-            params.append(role)
-        row = self._conn.execute(sql, params).fetchone()
-        return int(row["n"]) if row is not None else 0
+        return self.db.alert_count(role=role, session_id=session_id, days=days, now=now)
+
+    def stats(self) -> dict[str, int]:
+        return self.db.stats()
 
 
-def _now() -> str:
-    return datetime.now().isoformat(timespec="seconds")
+def _decision_dump(decision: object) -> dict[str, object] | None:
+    if decision is None:
+        return None
+    dump = getattr(decision, "model_dump", None)
+    return dump() if callable(dump) else None
 
 
 def _clip(text: str, limit: int) -> str:

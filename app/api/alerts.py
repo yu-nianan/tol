@@ -6,7 +6,6 @@ from fastapi import APIRouter, Query
 
 from app.core.errors import AppError
 from app.pipelines.decision.engine import get_engine
-from app.pipelines.notify.guardian import record_ack_in_session
 from app.schemas import AckRequest, Alert, AlertListResponse, AlertStatus, ReportResponse
 
 router = APIRouter(prefix="/api/v1", tags=["alerts"])
@@ -37,7 +36,7 @@ def list_alerts(
 @router.get("/alerts/{alert_id}", response_model=Alert, summary="查询告警")
 def get_alert(alert_id: str) -> Alert:
     engine = get_engine()
-    alert = engine.alerts.get(alert_id)
+    alert = engine.get_alert(alert_id)
     if alert is None:
         raise AppError("告警不存在", code="alert_not_found", status=404)
     return alert
@@ -47,13 +46,10 @@ def get_alert(alert_id: str) -> Alert:
 def ack_alert(alert_id: str, payload: AckRequest) -> Alert:
     engine = get_engine()
     try:
+        # 回执（谁、什么时候、怎么处理）由 engine 写回会话并落库，接口层不再重复写
         alert = engine.ack_alert(alert_id, payload.action, payload.note)
     except KeyError as exc:
         raise AppError("告警不存在", code="alert_not_found", status=404) from exc
-    # 人工处置结论回写会话，报告"通知记录"一节里能看到谁在什么时候怎么处理的
-    state = engine.sessions.get(alert.session_id)
-    if state is not None:
-        record_ack_in_session(state, alert, payload.action, payload.note)
     return alert
 
 

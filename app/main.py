@@ -17,6 +17,7 @@ from app.core.config import settings
 from app.core.errors import AppError, app_error_handler, unhandled_error_handler
 from app.core.limits import MAX_REQUEST_BYTES, BodySizeLimitMiddleware
 from app.core.logging import get_logger, setup_logging
+from app.pipelines.decision import agent as orchestration
 from app.pipelines.decision.engine import get_engine
 
 log = get_logger(__name__)
@@ -31,6 +32,8 @@ async def lifespan(_: FastAPI) -> AsyncIterator[None]:
         engine.kb.case_count,
         settings.llm_enabled,
     )
+    # 预热 Agent 的聊天客户端：不预热的话，"第一次检测"要多花约 5 秒在导入上（实测）。
+    orchestration.warmup()
     yield
     log.info("服务停止")
 

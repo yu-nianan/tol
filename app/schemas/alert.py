@@ -79,6 +79,12 @@ class Decision(BaseModel):
     evidence: list[Evidence] = Field(default_factory=list)
     reasons: list[str] = Field(default_factory=list)
     cap_applied: bool = False
+    # M13 Agent 编排（ADR-0010）：本轮是否有工具降级、降级了哪些工具。
+    # degraded=True 表示"这轮少了一些证据"，前端必须如实提示，不许显示成一切正常。
+    degraded: bool = False
+    degraded_tools: list[str] = Field(default_factory=list)
+    # 降级时触发了"分数只升不降"保底：本轮分数被抬回上一轮的水平
+    score_floor_applied: bool = False
     need_human: bool = False
     # 阶段序号 0=未命中剧本，1..4=接触/立威/隔离/诱导转账（T-07）
     stage_index: int = Field(0, ge=0, le=4)

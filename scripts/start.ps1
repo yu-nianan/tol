@@ -55,6 +55,27 @@ if ($listening) {
 
 $url = "http://127.0.0.1:$Port"
 Write-Host "解释器：$chosen"
+
+# 自动加载本地密钥（存在才加载，不存在就照常按"未配模型"启动）。
+# 不把密钥写进命令行，也不打印取值；文件本身不入库。
+$envFile = $null
+foreach ($candidate in @((Join-Path $root '.env'), (Join-Path $root 'env.local'))) {
+    if (Test-Path $candidate) { $envFile = $candidate; break }
+}
+if ($envFile) {
+    $count = 0
+    foreach ($line in Get-Content -LiteralPath $envFile) {
+        $trimmed = $line.Trim()
+        if (-not $trimmed -or $trimmed.StartsWith('#')) { continue }
+        $idx = $trimmed.IndexOf('=')
+        if ($idx -lt 1) { continue }
+        Set-Item -Path ("Env:" + $trimmed.Substring(0, $idx).Trim()) -Value $trimmed.Substring($idx + 1).Trim()
+        $count++
+    }
+    Write-Host "已加载本地密钥 $count 项（不显示取值）" -ForegroundColor DarkGray
+} else {
+    Write-Host '未找到本地密钥文件：判别走规则链路，模型未启用（页面会如实显示）' -ForegroundColor DarkGray
+}
 Write-Host ''
 Write-Host "  演示页   $url" -ForegroundColor Green
 Write-Host "  接口文档 $url/docs" -ForegroundColor Green

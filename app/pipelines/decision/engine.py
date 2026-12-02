@@ -13,6 +13,7 @@ from functools import lru_cache
 
 from app.core.config import KB_DIR, settings
 from app.core.logging import get_logger
+from app.pipelines.decision import agent as orchestration
 from app.pipelines.decision.scoring import (
     CASE_MIN_SIM,
     DIM_WEIGHTS,
@@ -157,9 +158,16 @@ class DetectionEngine:
             evidence.insert(0, context)
 
         script = self._match_script(masked)
+        # M13 Agent 编排（ADR-0010）：模型自己决定调哪些工具、调几次，只交回证据。
+        # 三道闸都在 agent.py 里：最多 5 次调用、编号白名单、片段必须是原文。
+        outcome = orchestration.AgentOutcome()
         if settings.llm_enabled:
             hints = [script.stage_label] if script else []
-            evidence.extend(llm.extract_evidence(masked, hints))
+            outcome = orchestration.run_agent(masked, hints, self.kb)
+            evidence.extend(outcome.evidences)
+            if outcome.degraded:
+                # Agent 降级就退回改造前的单次抽取，保证"少了几条"而不是"一条没有"
+                evidence.extend(llm.extract_evidence(masked, hints))
 
         for row in self.kb.search_cases(masked, top_k=2):
             case, similarity = row[0], row[1]
@@ -209,6 +217,17 @@ class DetectionEngine:
             reasons.append(
                 f"无检索案例引用，按幻觉抑制封顶 {CAP_WITHOUT_EVIDENCE:.0f} 分（最高 L2）"
             )
+        # 降级保底（ADR-0010）：Agent 缺证据导致本轮分数回落时，取上一轮分数。
+        # 只在降级场景生效——正常判定里跌分是真实信号，不许抹平。
+        score_floor_applied = False
+        previous = state.last_decision
+        if outcome.degraded and previous is not None and score < previous.score:
+            reasons.append(
+                f"本轮工具降级（{'、'.join(outcome.degraded_tools) or '未知名'}），"
+                f"分数按上一轮 {previous.score:.1f} 保底，不回落到 {score:.1f}"
+            )
+            score = previous.score
+            score_floor_applied = True
         level = level_for(score)
         decision = Decision(
             score=score,
@@ -217,6 +236,9 @@ class DetectionEngine:
             evidence=scored,
             reasons=reasons,
             cap_applied=cap_applied,
+            degraded=outcome.degraded,
+            degraded_tools=list(outcome.degraded_tools),
+            score_floor_applied=score_floor_applied,
             need_human=level >= Level.L2,
             stage_index=state.stage_index,
             cited_case_ids=list(dict.fromkeys(cited_case_ids)),

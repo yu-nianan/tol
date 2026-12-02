@@ -158,7 +158,7 @@ class DetectionEngine:
             evidence.insert(0, context)
 
         script = self._match_script(masked)
-        # M13 Agent 编排（ADR-0010）：模型自己决定调哪些工具、调几次，只交回证据。
+        # M13 Agent 编排（ADR-0013）：模型自己决定调哪些工具、调几次，只交回证据。
         # 三道闸都在 agent.py 里：最多 5 次调用、编号白名单、片段必须是原文。
         outcome = orchestration.AgentOutcome()
         if settings.llm_enabled:
@@ -217,7 +217,7 @@ class DetectionEngine:
             reasons.append(
                 f"无检索案例引用，按幻觉抑制封顶 {CAP_WITHOUT_EVIDENCE:.0f} 分（最高 L2）"
             )
-        # 降级保底（ADR-0010）：Agent 缺证据导致本轮分数回落时，取上一轮分数。
+        # 降级保底（ADR-0013）：Agent 缺证据导致本轮分数回落时，取上一轮分数。
         # 只在降级场景生效——正常判定里跌分是真实信号，不许抹平。
         score_floor_applied = False
         previous = state.last_decision

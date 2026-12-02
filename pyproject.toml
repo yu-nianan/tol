@@ -8,7 +8,7 @@ dependencies = [
     "uvicorn[standard]>=0.27",
     "pydantic>=2.5",
     "httpx>=0.27",
-    # Agent 编排（ADR-0010）：只用了"带 tools 的聊天请求"和"读回 tool_calls"两件事，
+    # Agent 编排（ADR-0013）：只用了"带 tools 的聊天请求"和"读回 tool_calls"两件事，
     # 没用到 Chain / Memory / AgentExecutor，所以不装整套 langchain。
     # 版本上限要卡住：langchain-core 0.4 起 StructuredTool 的签名变过。
     "langchain-core>=0.3,<0.4",

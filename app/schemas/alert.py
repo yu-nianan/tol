@@ -79,7 +79,7 @@ class Decision(BaseModel):
     evidence: list[Evidence] = Field(default_factory=list)
     reasons: list[str] = Field(default_factory=list)
     cap_applied: bool = False
-    # M13 Agent 编排（ADR-0010）：本轮是否有工具降级、降级了哪些工具。
+    # M13 Agent 编排（ADR-0013）：本轮是否有工具降级、降级了哪些工具。
     # degraded=True 表示"这轮少了一些证据"，前端必须如实提示，不许显示成一切正常。
     degraded: bool = False
     degraded_tools: list[str] = Field(default_factory=list)

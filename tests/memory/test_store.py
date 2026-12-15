@@ -66,7 +66,7 @@ def test_restart_keeps_history(tmp_path) -> None:
 
     assert second.turn_count("s1") == 1
     assert "安全账户" in second.recent_summary("s1")
-    assert second.alert_count() == 1
+    assert second.alert_count(now=NOW) == 1
     assert second.recent_alerts("s1", now=NOW)[0]["alert_id"] == "A1"
 
 
@@ -106,10 +106,10 @@ def test_alert_count_filters_by_role(tmp_path) -> None:
     store.record_alert(_alert("A1", Level.L3, session_id="s2"))
     store.record_alert(_alert("A2", Level.L2, session_id="s2"))
 
-    assert store.alert_count() == 2
-    assert store.alert_count(role="elder") == 0
-    assert store.alert_count(role="normal") == 2
-    assert store.alert_count(session_id="s2") == 2
+    assert store.alert_count(now=NOW) == 2
+    assert store.alert_count(role="elder", now=NOW) == 0
+    assert store.alert_count(role="normal", now=NOW) == 2
+    assert store.alert_count(session_id="s2", now=NOW) == 2
 
 
 def test_recent_alerts_filters_window_and_level(tmp_path) -> None:
